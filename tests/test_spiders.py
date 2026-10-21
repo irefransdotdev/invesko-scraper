@@ -1,6 +1,6 @@
-"""Spiders: uitf (daily, DB-driven work list with as-of probe), uitf_discover
-(catalog), pifa (single page with as-of check), and pse_dividends
-(PSE Edge company directory + dividends tabs)."""
+"""Spiders: uitf (DB-driven work list, always scrapes every bank),
+uitf_discover (catalog), pifa (single page with as-of check), and
+pse_dividends (PSE Edge company directory + dividends tabs)."""
 
 import asyncio
 import logging
@@ -14,7 +14,7 @@ from items import SOURCE_MUTUAL, SOURCE_UITF, DividendItem, NavpuItem, PseCompan
 from spiders.pifa import PifaSpider
 from spiders.pse_dividends import PseDividendsSpider
 from spiders.pse_dividends_current_month import PseDividendsCurrentMonthSpider
-from spiders.uitf import UitfSpider, manila_today
+from spiders.uitf import UitfSpider
 from spiders.uitf_discover import UitfDiscoverSpider
 
 PROVIDERS_HTML = """
@@ -334,106 +334,20 @@ def uitf_response(html=None, bank_id=3):
     )
 
 
-def uitf_requests(db_date, force=""):
-    """Seed banks + navpu, start the spider, return (spider, requests)."""
+def test_uitf_scrapes_every_bank_without_freshness_checks(db):
     seed_banks((3, "BPI WEALTH"), (7, "China Banking Corporation"))
-    seed_navpu(SOURCE_UITF, db_date, batch_name="BPI WEALTH")
-    spider = UitfSpider(force=force)
-    return spider, run_start(spider)
-
-
-def test_uitf_skips_when_db_as_of_is_today(db, caplog):
-    with caplog.at_level(logging.INFO, logger="uitf"):
-        _, requests = uitf_requests(manila_today())
-    assert requests == []
-    logs = [r.getMessage() for r in caplog.records]
-    assert any(
-        f"DB as-of date: {manila_today()}, today: {manila_today()}" in m
-        for m in logs
-    )
-    assert any("up to date" in m for m in logs)
-
-
-def test_uitf_probes_freshest_bank_when_db_behind_today(db):
-    seed_banks((3, "BPI WEALTH"), (7, "China Banking Corporation"))
-    seed_navpu(SOURCE_UITF, "2026-08-11", batch_name="BPI WEALTH")
+    # DB already holds a date far in the future - the spider must still crawl.
+    seed_navpu(SOURCE_UITF, "2099-01-01", batch_name="BPI WEALTH")
     seed_navpu(
-        SOURCE_UITF, "2026-08-12", fund_id=20,
+        SOURCE_UITF, "2099-01-02", fund_id=20,
         batch_key="7", batch_name="China Banking Corporation",
     )
-    spider = UitfSpider()
-    requests = run_start(spider)
-    # bank 7 published most recently in the DB - it is the probe target
-    assert [r.url for r in requests] == [
-        "https://uitf.com.ph/daily_navpu.php?bank_id=7"
-    ]
-    assert requests[0].callback.__name__ == "parse_probe"
-    assert requests[0].cb_kwargs["bank_name"] == "China Banking Corporation"
-    assert spider.remaining_banks == [(3, "BPI WEALTH")]
-
-
-def test_uitf_probe_unchanged_date_skips_everything(db, caplog):
-    seed_banks((3, "BPI WEALTH"), (7, "China Banking Corporation"))
-    seed_navpu(SOURCE_UITF, "2026-08-11", batch_name="BPI WEALTH")
-    spider = UitfSpider()
-    run_start(spider)  # issues the probe request
-    with caplog.at_level(logging.INFO, logger="uitf"):
-        output = list(
-            spider.parse_probe(
-                uitf_response(UITF_PAGE_HTML.format(date="Aug 11, 2026")),
-                bank_name="BPI WEALTH",
-            )
-        )
-    assert output == []
-    logs = [r.getMessage() for r in caplog.records]
-    assert any("no new data" in m for m in logs)
-
-
-def test_uitf_probe_newer_date_parses_probe_and_continues(db, caplog):
-    seed_banks((3, "BPI WEALTH"), (7, "China Banking Corporation"))
-    seed_navpu(SOURCE_UITF, "2026-08-11", batch_name="BPI WEALTH")
-    spider = UitfSpider()
-    run_start(spider)
-    with caplog.at_level(logging.INFO, logger="uitf"):
-        output = list(
-            spider.parse_probe(
-                uitf_response(UITF_PAGE_HTML.format(date="Oct 13, 2026")),
-                bank_name="BPI WEALTH",
-            )
-        )
-    navpu_items = [o for o in output if isinstance(o, NavpuItem)]
-    bank_reqs = [o for o in output if isinstance(o, scrapy.Request)]
-    assert [i.fund_id for i in navpu_items] == ["48"]  # probe page parsed too
-    assert [r.url for r in bank_reqs] == [
-        "https://uitf.com.ph/daily_navpu.php?bank_id=7"
-    ]
-    logs = [r.getMessage() for r in caplog.records]
-    assert any("new data" in m for m in logs)
-
-
-def test_uitf_probe_missing_date_fails_open(db, caplog):
-    seed_banks((3, "BPI WEALTH"), (7, "China Banking Corporation"))
-    seed_navpu(SOURCE_UITF, "2026-08-11", batch_name="BPI WEALTH")
-    spider = UitfSpider()
-    run_start(spider)
-    blank = uitf_response("<html><body><p>moved</p></body></html>")
-    with caplog.at_level(logging.WARNING, logger="uitf"):
-        output = list(spider.parse_probe(blank, bank_name="BPI WEALTH"))
-    bank_reqs = [o for o in output if isinstance(o, scrapy.Request)]
-    assert [r.url for r in bank_reqs] == [
-        "https://uitf.com.ph/daily_navpu.php?bank_id=7"
-    ]
-    assert any(
-        "no as-of date" in r.getMessage() for r in caplog.records
-    )
-
-
-def test_uitf_force_scrapes_even_when_db_has_today(db):
-    _, requests = uitf_requests(manila_today(), force="1")
+    requests = run_start(UitfSpider())
     assert [r.url for r in requests] == [
         "https://uitf.com.ph/daily_navpu.php?bank_id=3",
         "https://uitf.com.ph/daily_navpu.php?bank_id=7",
     ]
+    assert all(r.callback.__name__ == "parse" for r in requests)
 
 
 def test_uitf_parse_logs_page_as_of_date(db, caplog):
