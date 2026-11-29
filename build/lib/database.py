@@ -131,6 +131,11 @@ UPSERT_FUND_SQL = """
 # Latest-only: overwrite the fund's single row; never accumulate history.
 # The as_of_date guard stops a stale/regressed feed from downgrading a
 # newer row (an unreadable "" as_of_date never overwrites either).
+# Two exceptions keep the row usable:
+#   - a real NAVPS may replace a NULL one even if its date is older, so a
+#     bad "N.S" batch (stored before the parser dropped it) can be repaired
+#     by the next weekday's data;
+#   - a NULL NAVPS never replaces a real one.
 UPSERT_NAVPU_SQL = """
     INSERT INTO navpu (
         source, fund_id, as_of_date, navpu, navpu_as_of,
@@ -146,7 +151,11 @@ UPSERT_NAVPU_SQL = """
         roi_10y = excluded.roi_10y,
         roi_ytd = excluded.roi_ytd,
         scraped_at = excluded.scraped_at
-    WHERE excluded.as_of_date >= navpu.as_of_date
+    WHERE (
+            excluded.as_of_date >= navpu.as_of_date
+            AND (excluded.navpu IS NOT NULL OR navpu.navpu IS NULL)
+        )
+        OR (excluded.navpu IS NOT NULL AND navpu.navpu IS NULL)
 """
 
 UPSERT_PSE_COMPANY_SQL = """
@@ -490,6 +499,29 @@ def get_latest_as_of_date(source: str) -> str | None:
             (source,),
         ).fetchone()
         return row[0] if row and row[0] else None
+    finally:
+        _safe_close(conn)
+
+
+def latest_batch_has_no_navpu(source: str) -> bool:
+    """True when every row at the newest as_of_date has a NULL NAVPS.
+
+    This is the fingerprint of a legacy weekend "N.S" batch: the date
+    advanced but no usable values were stored. The spider uses it to
+    re-scrape instead of treating the bad date as fresh.
+    """
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*), COUNT(navpu) FROM navpu "
+            "WHERE source = ? AND as_of_date = ("
+            "    SELECT MAX(as_of_date) FROM navpu "
+            "    WHERE source = ? AND as_of_date != ''"
+            ")",
+            (source, source),
+        ).fetchone()
+        total, with_navpu = row if row else (0, 0)
+        return total > 0 and with_navpu == 0
     finally:
         _safe_close(conn)
 

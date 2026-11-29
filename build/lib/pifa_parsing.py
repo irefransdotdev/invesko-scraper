@@ -10,7 +10,7 @@ The page-level "As of <strong>MM/DD/YYYY</strong>" date applies to every row.
 """
 
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 from items import MUTUAL_BATCH_KEY, SOURCE_MUTUAL, BatchDoneItem, NavpuItem
@@ -63,6 +63,26 @@ def to_iso(date_str: str) -> str:
         return datetime.strptime(date_str, "%m/%d/%Y").date().isoformat()
     except ValueError:
         return date_str
+
+
+# Philippine time (UTC+8, no DST) - used to decide whether "today" is a
+# weekday before touching the PIFA page.
+PHT = timezone(timedelta(hours=8))
+
+
+def today_pht() -> date:
+    return datetime.now(PHT).date()
+
+
+def last_weekday(day: date) -> date:
+    """Most recent Monday-Friday on or before `day`.
+
+    Saturday and Sunday both resolve to the preceding Friday, which is the
+    last day PIFA publishes real NAVPS values.
+    """
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
 
 
 def as_of_date_from(response) -> str | None:
@@ -124,6 +144,12 @@ def parse_pifa_page(response):
             navps_text, currency = split_currency(
                 cells[2].xpath("string(.)").get()
             )
+            navpu = number(navps_text)
+            if navpu is None:
+                # Weekend/holiday pages publish "n.s" (some rows say "N/A").
+                # Skip them: storing a blank NAVPS would overwrite the last
+                # good value in the app.
+                continue
             yield NavpuItem(
                 source=SOURCE_MUTUAL,
                 batch_key=MUTUAL_BATCH_KEY,
@@ -134,7 +160,7 @@ def parse_pifa_page(response):
                 category=group,
                 classification=classification,
                 currency=currency,
-                navpu=number(navps_text),
+                navpu=navpu,
                 navpu_as_of=as_of_date,
                 roi_1y=percent(cells[3].xpath("string(.)").get()),
                 roi_3y=percent(cells[4].xpath("string(.)").get()),

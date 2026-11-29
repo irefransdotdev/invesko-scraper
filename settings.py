@@ -73,6 +73,10 @@ ITEM_PIPELINES = {
 # HTTP-level retries (network errors, 429/5xx) - separate from DB save retries
 RETRY_TIMES = 3
 
+# PIFA spider: ignore the as-of freshness/weekend checks for one run.
+# Override per run with: scrapy crawl pifa -s FORCE_SCRAPE=1
+FORCE_SCRAPE = False
+
 # Enable and configure the AutoThrottle extension (disabled by default)
 # See https://docs.scrapy.org/en/latest/topics/autothrottle.html
 #AUTOTHROTTLE_ENABLED = True

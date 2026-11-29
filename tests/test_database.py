@@ -69,6 +69,70 @@ def test_same_date_correction_overwrites(conn):
     assert navpu == 100.75
 
 
+def test_real_navpu_backfills_over_null_newer_row(conn):
+    # A legacy weekend "N.S" batch could store NULL NAVPS under a newer date.
+    database.save_batch(
+        SOURCE_MUTUAL, "pifa", "PIFA", "2026-11-30",
+        [fund_item(
+            7, source=SOURCE_MUTUAL, batch_key="pifa", batch_name="PIFA",
+            as_of_date="2026-11-30", navpu=None,
+        )],
+    )
+    database.save_batch(
+        SOURCE_MUTUAL, "pifa", "PIFA", "2026-11-27",
+        [fund_item(
+            7, source=SOURCE_MUTUAL, batch_key="pifa", batch_name="PIFA",
+            as_of_date="2026-11-27", navpu=196.14,
+        )],
+    )
+    as_of, navpu = conn.execute(
+        "SELECT as_of_date, navpu FROM navpu"
+    ).fetchone()
+    assert (as_of, navpu) == ("2026-11-27", 196.14)
+
+
+def test_null_navpu_never_overwrites_real_value(conn):
+    database.save_batch(
+        SOURCE_UITF, "3", "BPI", "2026-11-27",
+        [fund_item(10, as_of_date="2026-11-27", navpu=196.14)],
+    )
+    database.save_batch(
+        SOURCE_UITF, "3", "BPI", "2026-11-27",
+        [fund_item(10, as_of_date="2026-11-27", navpu=None)],
+    )
+    navpu = conn.execute("SELECT navpu FROM navpu").fetchone()[0]
+    assert navpu == 196.14
+
+
+def test_latest_batch_has_no_navpu_flags_all_null(conn):
+    assert database.latest_batch_has_no_navpu(SOURCE_MUTUAL) is False
+    database.save_batch(
+        SOURCE_MUTUAL, "pifa", "PIFA", "2026-11-30",
+        [fund_item(
+            7, source=SOURCE_MUTUAL, batch_key="pifa", batch_name="PIFA",
+            as_of_date="2026-11-30", navpu=None,
+        )],
+    )
+    assert database.latest_batch_has_no_navpu(SOURCE_MUTUAL) is True
+
+
+def test_latest_batch_with_some_navpu_is_not_empty(conn):
+    database.save_batch(
+        SOURCE_MUTUAL, "pifa", "PIFA", "2026-11-30",
+        [
+            fund_item(
+                7, source=SOURCE_MUTUAL, batch_key="pifa", batch_name="PIFA",
+                as_of_date="2026-11-30", navpu=196.14,
+            ),
+            fund_item(
+                8, source=SOURCE_MUTUAL, batch_key="pifa", batch_name="PIFA",
+                as_of_date="2026-11-30", navpu=None,
+            ),
+        ],
+    )
+    assert database.latest_batch_has_no_navpu(SOURCE_MUTUAL) is False
+
+
 def test_mutual_batch_leaves_banks_untouched(conn):
     item = fund_item(
         7,

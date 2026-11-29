@@ -4,10 +4,11 @@ pse_dividends (PSE Edge company directory + dividends tabs)."""
 
 import asyncio
 import logging
+from urllib.parse import parse_qs
 
 import pytest
 import scrapy
-from scrapy.http import HtmlResponse
+from scrapy.http import FormRequest, HtmlResponse
 
 import database
 from items import SOURCE_MUTUAL, SOURCE_UITF, DividendItem, NavpuItem, PseCompanyItem
@@ -295,7 +296,7 @@ def pifa_response(html=PIFA_PAGE_HTML):
     )
 
 
-def seed_navpu(source, as_of, fund_id=10, **kw):
+def seed_navpu(source, as_of, fund_id=10, navpu=100.0, **kw):
     batch_key = "pifa" if source == SOURCE_MUTUAL else kw.pop("batch_key", "3")
     batch_name = "PIFA" if source == SOURCE_MUTUAL else kw.pop("batch_name", "BPI")
     item = NavpuItem(
@@ -305,7 +306,7 @@ def seed_navpu(source, as_of, fund_id=10, **kw):
         fund_id=str(fund_id),
         fund_name="Test Fund",
         as_of_date=as_of,
-        navpu=100.0,
+        navpu=navpu,
     )
     database.save_batch(source, batch_key, batch_name, as_of, [item])
 
@@ -366,9 +367,12 @@ def test_uitf_parse_logs_page_as_of_date(db, caplog):
     )
 
 
+WEEKDAY_RUN = "2026-10-09"  # Friday, matches PIFA_PAGE_HTML
+
+
 def test_pifa_skips_when_page_as_of_not_advanced(db, caplog):
     seed_navpu(SOURCE_MUTUAL, "2026-10-09")  # page fixture says 10/09/2026
-    spider = PifaSpider()
+    spider = PifaSpider(run_date=WEEKDAY_RUN)
     with caplog.at_level(logging.INFO, logger="pifa"):
         output = list(spider.parse(pifa_response()))
     assert output == []
@@ -377,9 +381,21 @@ def test_pifa_skips_when_page_as_of_not_advanced(db, caplog):
     assert any("up to date" in m for m in logs)
 
 
+def test_pifa_rescrapes_when_latest_batch_has_no_navpu(db, caplog):
+    # Legacy bad weekend batch: the date advanced but every NAVPS is NULL.
+    seed_navpu(SOURCE_MUTUAL, "2026-10-09", navpu=None)
+    spider = PifaSpider(run_date=WEEKDAY_RUN)
+    with caplog.at_level(logging.INFO, logger="pifa"):
+        output = list(spider.parse(pifa_response()))
+    assert any(isinstance(o, NavpuItem) for o in output)
+    assert any(
+        "has no NAVPS" in r.getMessage() for r in caplog.records
+    )
+
+
 def test_pifa_yields_when_page_as_of_advances(db):
     seed_navpu(SOURCE_MUTUAL, "2026-10-08")
-    spider = PifaSpider()
+    spider = PifaSpider(run_date=WEEKDAY_RUN)
     output = list(spider.parse(pifa_response()))
     navpu_items = [o for o in output if isinstance(o, NavpuItem)]
     assert len(navpu_items) == 1
@@ -388,14 +404,113 @@ def test_pifa_yields_when_page_as_of_advances(db):
 
 
 def test_pifa_empty_db_yields_items(db):
-    spider = PifaSpider()
+    spider = PifaSpider(run_date=WEEKDAY_RUN)
     output = list(spider.parse(pifa_response()))
     assert any(isinstance(o, NavpuItem) for o in output)
 
 
 def test_pifa_force_yields_even_when_unchanged(db):
     seed_navpu(SOURCE_MUTUAL, "2026-10-09")
-    spider = PifaSpider(force="true")
+    spider = PifaSpider(force="true", run_date=WEEKDAY_RUN)
+    output = list(spider.parse(pifa_response()))
+    assert any(isinstance(o, NavpuItem) for o in output)
+
+
+@pytest.mark.parametrize("weekend_run", ["2026-11-28", "2026-11-29"])
+def test_pifa_weekend_fetches_friday_history(db, caplog, weekend_run):
+    # Sat/Sun pages show the next business day with "N.S" - ask for Friday.
+    spider = PifaSpider(run_date=weekend_run)
+    with caplog.at_level(logging.INFO, logger="pifa"):
+        output = list(spider.parse(pifa_response()))
+    assert len(output) == 1
+    request = output[0]
+    assert isinstance(request, FormRequest)
+    assert request.url == "https://pifa.com.ph/facts-figures/"
+    assert parse_qs(request.body.decode())["nav_date"] == ["2026-11-27"]
+    assert request.callback.__name__ == "parse_history"
+    assert any(
+        "latest weekday 2026-11-27" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_pifa_weekend_force_still_fetches_friday(db):
+    spider = PifaSpider(force="true", run_date="2026-11-28")
+    output = list(spider.parse(pifa_response()))
+    assert isinstance(output[0], FormRequest)
+    assert parse_qs(output[0].body.decode())["nav_date"] == ["2026-11-27"]
+
+
+def test_pifa_parse_history_yields_friday_items(db):
+    spider = PifaSpider(run_date="2026-11-28")
+    html = PIFA_PAGE_HTML.replace("10/09/2026", "11/27/2026")
+    output = list(
+        spider.parse_history(pifa_response(html), target_date="2026-11-27")
+    )
+    navpu_items = [o for o in output if isinstance(o, NavpuItem)]
+    assert len(navpu_items) == 1
+    assert navpu_items[0].as_of_date == "2026-11-27"
+    assert navpu_items[0].navpu == 198.25
+
+
+def test_pifa_parse_history_with_ns_leaves_db_unchanged(db, caplog):
+    html = PIFA_PAGE_HTML.replace("10/09/2026", "11/27/2026").replace(
+        "198.25", "N.S"
+    )
+    spider = PifaSpider(run_date="2026-11-28")
+    with caplog.at_level(logging.WARNING, logger="pifa"):
+        output = list(
+            spider.parse_history(pifa_response(html), target_date="2026-11-27")
+        )
+    assert output == []
+    assert any(
+        "no numeric NAVPS" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_pifa_parse_history_retries_on_unprocessed_response(db, caplog):
+    # PIFA sometimes answers the POST with the default 01/01/1970 page.
+    html = PIFA_PAGE_HTML.replace("10/09/2026", "01/01/1970").replace(
+        "198.25", "N.S"
+    )
+    spider = PifaSpider(run_date="2026-11-28")
+    with caplog.at_level(logging.WARNING, logger="pifa"):
+        output = list(
+            spider.parse_history(pifa_response(html), target_date="2026-11-27")
+        )
+    assert len(output) == 1
+    assert isinstance(output[0], FormRequest)
+    assert parse_qs(output[0].body.decode())["nav_date"] == ["2026-11-27"]
+    assert any("retrying once" in r.getMessage() for r in caplog.records)
+
+
+def test_pifa_weekday_all_ns_retries_today_history(db):
+    html = PIFA_PAGE_HTML.replace("198.25", "N.S")
+    spider = PifaSpider(run_date=WEEKDAY_RUN)
+    output = list(spider.parse(pifa_response(html)))
+    assert len(output) == 1
+    assert isinstance(output[0], FormRequest)
+    assert parse_qs(output[0].body.decode())["nav_date"] == [WEEKDAY_RUN]
+
+
+def test_pifa_force_via_setting(db):
+    from scrapy.crawler import Crawler
+    from scrapy.settings import Settings
+
+    seed_navpu(SOURCE_MUTUAL, "2026-10-09")
+    crawler = Crawler(PifaSpider, Settings({"FORCE_SCRAPE": True}))
+    spider = PifaSpider.from_crawler(crawler, run_date=WEEKDAY_RUN)
+    output = list(spider.parse(pifa_response()))
+    assert any(isinstance(o, NavpuItem) for o in output)
+
+
+def test_pifa_force_via_environment(db, monkeypatch):
+    from scrapy.crawler import Crawler
+    from scrapy.settings import Settings
+
+    monkeypatch.setenv("FORCE_SCRAPE", "1")
+    seed_navpu(SOURCE_MUTUAL, "2026-10-09")
+    crawler = Crawler(PifaSpider, Settings())
+    spider = PifaSpider.from_crawler(crawler, run_date=WEEKDAY_RUN)
     output = list(spider.parse(pifa_response()))
     assert any(isinstance(o, NavpuItem) for o in output)
 

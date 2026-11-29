@@ -109,13 +109,24 @@ PIFA_HTML = """
 <tr>
   <td></td>
   <td>Gamma Bond Fund</td>
-  <td>N/A</td>
+  <td>9.8765</td>
   <td>2.75%</td>
   <td>N/A</td>
   <td>N/A</td>
   <td>N/A</td>
   <td>2.01%</td>
   <td><a href="https://pifa.com.ph/facts-figures/nav-history/?fund_id=9">See All</a></td>
+</tr>
+<tr>
+  <td></td>
+  <td>Weekend Fund - shows n.s</td>
+  <td>n.s</td>
+  <td>N/A</td>
+  <td>N/A</td>
+  <td>N/A</td>
+  <td>N/A</td>
+  <td>N/A</td>
+  <td><a href="https://pifa.com.ph/facts-figures/nav-history/?fund_id=10">See All</a></td>
 </tr>
 </tbody>
 </table>
@@ -207,8 +218,13 @@ def test_pifa_parser_groups_returns_and_marker():
     gamma = funds[4]
     assert gamma.category == "Bond Funds"
     assert gamma.classification == "Peso securities (shares)"
-    assert gamma.navpu is None  # N/A NAVPS
+    assert gamma.navpu == 9.8765
     assert gamma.roi_1y == 2.75
+
+    # "n.s" (weekend/holiday) rows have no NAVPS and must be skipped so they
+    # never overwrite a real value in the database.
+    assert all(fund.navpu is not None for fund in funds)
+    assert "10" not in {fund.fund_id for fund in funds}
 
     assert marker[0].source == "mutual"
     assert marker[0].batch_key == "pifa"
